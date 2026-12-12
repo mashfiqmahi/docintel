@@ -1,0 +1,55 @@
+import uuid
+from django.db import models
+
+
+class Document(models.Model):
+    class Status(models.TextChoices):
+        UPLOADED = "UPLOADED"
+        PROCESSING = "PROCESSING"
+        COMPLETED = "COMPLETED"
+        NEEDS_REVIEW = "NEEDS_REVIEW"
+        FAILED = "FAILED"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    filename = models.CharField(max_length=255)
+    file = models.FileField(upload_to="%Y/%m/")
+    file_hash = models.CharField(max_length=64, db_index=True)
+    mime = models.CharField(max_length=100)
+    kind = models.CharField(max_length=20)
+    size = models.BigIntegerField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.UPLOADED, db_index=True)
+    stage = models.CharField(max_length=30, default="UPLOADED")
+    progress = models.PositiveSmallIntegerField(default=0)
+    error_code = models.CharField(max_length=30, blank=True)
+    error_message = models.TextField(blank=True)
+    page_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    warnings = models.JSONField(default=list, blank=True)
+
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class DocumentPage(models.Model):
+    document = models.ForeignKey(Document, related_name="pages", on_delete=models.CASCADE)
+    page_no = models.PositiveIntegerField()
+    text = models.TextField(blank=True)
+    method = models.CharField(max_length=10, default="digital")  # digital | ocr | sheet
+    ocr_confidence = models.FloatField(null=True, blank=True)
+    error = models.TextField(blank=True)
+    data = models.JSONField(null=True, blank=True)   # structured rows for sheet pages
+
+    class Meta:
+        unique_together = ("document", "page_no")
+        ordering = ["page_no"]
+
+
+class ProcessingEvent(models.Model):
+    document = models.ForeignKey(Document, related_name="events", on_delete=models.CASCADE)
+    stage = models.CharField(max_length=30)
+    status = models.CharField(max_length=20)  # started | ok | error
+    duration_ms = models.PositiveIntegerField(default=0)
+    detail = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
