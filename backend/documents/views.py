@@ -22,6 +22,15 @@ class DocumentViewSet(viewsets.ReadOnlyModelViewSet):
         doc = self.get_object()
         return Response([{"page_no": p.page_no, "method": p.method, "chars": len(p.text),
                           "preview": p.text[:200], "error": p.error} for p in doc.pages.all()])
+                          
+    
+    @action(detail=True, methods=["get"])
+    def result(self, request, pk=None):
+        doc = self.get_object()
+        return Response([{"segment": r.segment, "pages": [r.page_start, r.page_end],
+                          "overall_confidence": r.overall_confidence, "needs_review": r.needs_review,
+                          "review_reasons": r.review_reasons, "error": r.error, "data": r.data}
+                         for r in doc.results.all()])
     
     def get_queryset(self):
         qs = super().get_queryset()

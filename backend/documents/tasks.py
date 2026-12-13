@@ -1,10 +1,11 @@
+import hashlib
 import logging
+import os
 from celery import shared_task, chord
 
-from pipeline import pdf_reader, spreadsheet, ocr
+from pipeline import pdf_reader, spreadsheet, ocr, extractor, llm, prompts
 from pipeline.errors import ProcessingError
-from .models import Document, DocumentPage, ProcessingEvent
-
+from .models import Document, DocumentPage, ProcessingEvent, ExtractionResult
 log = logging.getLogger(__name__)
 CHUNK_PAGES = 20
 
@@ -27,10 +28,11 @@ def fail(doc, code, message):
 def finish_text_stage(doc, warnings):
     doc.warnings = warnings
     doc.save(update_fields=["warnings", "updated_at"])
-    set_stage(doc, "TEXT_EXTRACTED", 90)
-    # Step 4 will enqueue LLM extraction here instead of completing.
-    set_stage(doc, "COMPLETED", 100, Document.Status.COMPLETED)
-
+    set_stage(doc, "TEXT_EXTRACTED", 40)
+    if doc.kind == "spreadsheet":   # ledgers are reconciled in step 5, not sent to the LLM
+        set_stage(doc, "COMPLETED", 100, Document.Status.COMPLETED)
+    else:
+        extract_document.delay(str(doc.id))
 
 def finalize_ocr_text(doc):
     pages = doc.pages.all()
@@ -101,7 +103,7 @@ def extract_pdf_chunk(self, doc_id, start, end):
          for n, t, m, c, err in rows],
         ignore_conflicts=True)
     done = DocumentPage.objects.filter(document_id=doc_id).count()
-    Document.objects.filter(pk=doc_id).update(progress=10 + int(80 * done / max(doc.page_count, 1)))
+    Document.objects.filter(pk=doc_id).update(progress=10 + int(30 * done / max(doc.page_count, 1)))
     return len(rows)
 
 
@@ -122,3 +124,73 @@ def finalize_pdf(results, doc_id):
     except Exception as e:
         log.exception("finalize_pdf failed")
         fail(doc, "INTERNAL", e)
+        
+def _as_res(row):
+    return {"data": row.data, "overall_confidence": row.overall_confidence,
+            "needs_review": row.needs_review, "review_reasons": row.review_reasons}
+
+
+@shared_task
+def extract_document(doc_id):
+    doc = Document.objects.get(pk=doc_id)
+    Document.objects.filter(pk=doc_id).update(error_code="", error_message="")
+    try:
+        set_stage(doc, "EXTRACTION", 45, Document.Status.PROCESSING)
+        pages = list(doc.pages.exclude(text="").order_by("page_no").values_list("page_no", "text"))
+        segs = extractor.segment(pages)
+        if not segs:
+            raise ProcessingError("OCR_EMPTY", "No text to extract from")
+        doc.results.filter(segment__gte=len(segs)).delete()   # drop stale segments on reprocess
+        chord([extract_segment.s(doc_id, s["idx"], s["start"], s["end"], len(segs)) for s in segs])(
+            finalize_extraction.s(doc_id))
+    except ProcessingError as e:
+        fail(doc, e.code, e)
+    except Exception as e:
+        log.exception("extract_document failed")
+        fail(doc, "INTERNAL", e)
+
+
+@shared_task(bind=True, max_retries=4)
+def extract_segment(self, doc_id, idx, start, end, total):
+    rows = (DocumentPage.objects.filter(document_id=doc_id, page_no__gte=start, page_no__lte=end)
+            .exclude(text="").order_by("page_no").values_list("page_no", "text"))
+    text = "\n\n".join(f"[page {n}]\n{t}" for n, t in rows)
+    h = hashlib.sha256((prompts.VERSION + text).encode()).hexdigest()
+    res, error = None, ""
+    try:
+        cached = ExtractionResult.objects.filter(source_hash=h, is_corrected=False, error="").first()
+        res = _as_res(cached) if cached else extractor.extract(text)
+    except llm.LLMTransientError as e:
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=e, countdown=min(5 * 2 ** self.request.retries, 120))
+        error = f"LLM_UNAVAILABLE: {e}"
+    except llm.LLMNotConfigured:
+        error = "LLM_NOT_CONFIGURED"
+    except Exception as e:   # a segment must never leave the chord hanging
+        log.exception("extract_segment failed")
+        error = f"{type(e).__name__}: {e}"[:300]
+    ExtractionResult.objects.update_or_create(
+        document_id=doc_id, segment=idx,
+        defaults={"page_start": start, "page_end": end, "source_hash": h,
+                  "prompt_version": prompts.VERSION, "model": os.environ.get("LLM_MODEL", ""),
+                  "data": res["data"] if res else {},
+                  "overall_confidence": res["overall_confidence"] if res else 0,
+                  "needs_review": res["needs_review"] if res else True,
+                  "review_reasons": res["review_reasons"] if res else [error[:200]],
+                  "error": error, "is_corrected": False})
+    done = ExtractionResult.objects.filter(document_id=doc_id).count()
+    Document.objects.filter(pk=doc_id).update(progress=45 + int(50 * done / max(total, 1)))
+    return idx
+
+
+@shared_task
+def finalize_extraction(results, doc_id):
+    doc = Document.objects.get(pk=doc_id)
+    qs = doc.results.all()
+    total, errs = qs.count(), qs.exclude(error="").count()
+    if total and errs == total:
+        code = "LLM_NOT_CONFIGURED" if qs.filter(error="LLM_NOT_CONFIGURED").exists() else "LLM_ERROR"
+        return fail(doc, code, qs.first().error)
+    set_stage(doc, "EXTRACTED", 95)
+    status = Document.Status.NEEDS_REVIEW if qs.filter(needs_review=True).exists() else Document.Status.COMPLETED
+    set_stage(doc, "COMPLETED", 100, status)

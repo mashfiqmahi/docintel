@@ -53,3 +53,24 @@ class ProcessingEvent(models.Model):
     duration_ms = models.PositiveIntegerField(default=0)
     detail = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    
+class ExtractionResult(models.Model):
+    document = models.ForeignKey(Document, related_name="results", on_delete=models.CASCADE)
+    segment = models.PositiveIntegerField(default=0)
+    page_start = models.PositiveIntegerField(default=1)
+    page_end = models.PositiveIntegerField(default=1)
+    data = models.JSONField(default=dict)
+    overall_confidence = models.FloatField(default=0)
+    needs_review = models.BooleanField(default=True)
+    review_reasons = models.JSONField(default=list)
+    error = models.TextField(blank=True)
+    model = models.CharField(max_length=100, blank=True)
+    prompt_version = models.CharField(max_length=10, blank=True)
+    source_hash = models.CharField(max_length=64, db_index=True, blank=True)
+    is_corrected = models.BooleanField(default=False)
+    version = models.PositiveIntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("document", "segment")
+        ordering = ["segment"]
