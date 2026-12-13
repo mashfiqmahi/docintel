@@ -1,6 +1,6 @@
 import fitz  # PyMuPDF
 from .errors import ProcessingError
-
+from . import ocr
 MIN_CHARS = 50  # fewer characters than this on a page => treat as scanned
 
 
@@ -24,9 +24,16 @@ def extract_pages(path, start, end):
     with fitz.open(path) as pdf:
         for n in range(start, end + 1):
             try:
-                text = pdf[n - 1].get_text("text").strip()
-                method = "digital" if len(text) >= MIN_CHARS else "scan"  # Step 3: OCR "scan" pages here
-                out.append((n, text, method, None, ""))
+                page = pdf[n - 1]
+                text = page.get_text("text").strip()
+                if len(text) >= MIN_CHARS:
+                    out.append((n, text, "digital", None, ""))
+                    continue
+                if not page.get_images() and not page.get_drawings() and not text:
+                    out.append((n, "", "blank", None, ""))  # truly empty page, skip OCR
+                    continue
+                ocr_text, conf = ocr.ocr_pdf_page(page)
+                out.append((n, ocr_text or text, "ocr", conf, ""))
             except Exception as e:
                 out.append((n, "", "error", None, str(e)[:300]))
     return out

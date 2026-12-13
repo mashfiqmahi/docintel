@@ -1,7 +1,7 @@
 import logging
 from celery import shared_task, chord
 
-from pipeline import pdf_reader, spreadsheet
+from pipeline import pdf_reader, spreadsheet, ocr
 from pipeline.errors import ProcessingError
 from .models import Document, DocumentPage, ProcessingEvent
 
@@ -32,6 +32,22 @@ def finish_text_stage(doc, warnings):
     set_stage(doc, "COMPLETED", 100, Document.Status.COMPLETED)
 
 
+def finalize_ocr_text(doc):
+    pages = doc.pages.all()
+    warnings = []
+    errors = pages.filter(method="error").count()
+    if errors:
+        warnings.append(f"{errors} pages failed to read")
+    low = pages.filter(ocr_confidence__lt=ocr.LOW_CONF).exclude(text="").count()
+    if low:
+        warnings.append(f"{low} pages have low OCR confidence (<{int(ocr.LOW_CONF)}%), review needed")
+    if errors == pages.count():
+        raise ProcessingError("CORRUPTED", "No page could be read")
+    if not pages.exclude(text="").exists():
+        raise ProcessingError("OCR_EMPTY", "No text could be recognized")
+    finish_text_stage(doc, warnings)
+
+
 @shared_task(bind=True, autoretry_for=(ConnectionError, TimeoutError), retry_backoff=True, max_retries=3)
 def process_document(self, doc_id):
     doc = Document.objects.get(pk=doc_id)
@@ -58,8 +74,15 @@ def process_document(self, doc_id):
             doc.page_count = len(pages)
             doc.save(update_fields=["page_count", "updated_at"])
             finish_text_stage(doc, warnings)
-        else:
-            raise ProcessingError("OCR_NOT_READY", "Image OCR is added in step 3")
+        elif doc.kind == "image":
+            set_stage(doc, "OCR", 10)
+            rows = ocr.ocr_image_file(path)
+            DocumentPage.objects.bulk_create([
+                DocumentPage(document=doc, page_no=n, text=t, method=m, ocr_confidence=c, error=err)
+                for n, t, m, c, err in rows])
+            doc.page_count = len(rows)
+            doc.save(update_fields=["page_count", "updated_at"])
+            finalize_ocr_text(doc)
     except ProcessingError as e:
         fail(doc, e.code, e)
     except (ConnectionError, TimeoutError):
@@ -69,7 +92,7 @@ def process_document(self, doc_id):
         fail(doc, "INTERNAL", e)
 
 
-@shared_task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=2)
+@shared_task(bind=True, autoretry_for=(OSError,), retry_backoff=True, max_retries=2, soft_time_limit=600)
 def extract_pdf_chunk(self, doc_id, start, end):
     doc = Document.objects.get(pk=doc_id)
     rows = pdf_reader.extract_pages(doc.file.path, start, end)
@@ -86,23 +109,14 @@ def extract_pdf_chunk(self, doc_id, start, end):
 def finalize_pdf(results, doc_id):
     doc = Document.objects.get(pk=doc_id)
     try:
-        pages = doc.pages.all()
-        got, total = pages.count(), doc.page_count
-        errors = pages.filter(method="error").count()
-        scans = pages.filter(method="scan").count()
-        with_text = pages.exclude(text="").count()
-        warnings = []
+        got, total = doc.pages.count(), doc.page_count
         if got < total:
-            warnings.append(f"{total - got} pages were not processed")
-        if errors:
-            warnings.append(f"{errors} pages failed to read")
-        if scans:
-            warnings.append(f"{scans} scanned pages have no text yet (OCR comes in step 3)")
-        if errors == total:
-            raise ProcessingError("CORRUPTED", "No page could be read")
-        if with_text == 0 and scans == 0:
-            raise ProcessingError("OCR_EMPTY", "No text found in document")
-        finish_text_stage(doc, warnings)
+            doc.warnings = [f"{total - got} pages were not processed"]
+            doc.save(update_fields=["warnings", "updated_at"])
+        finalize_ocr_text(doc)
+        if got < total:  # finish_text_stage overwrote warnings, restore it
+            doc.warnings = [f"{total - got} pages were not processed"] + doc.warnings
+            doc.save(update_fields=["warnings", "updated_at"])
     except ProcessingError as e:
         fail(doc, e.code, e)
     except Exception as e:
