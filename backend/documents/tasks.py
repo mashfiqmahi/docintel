@@ -3,9 +3,9 @@ import logging
 import os
 from celery import shared_task, chord
 
-from pipeline import pdf_reader, spreadsheet, ocr, extractor, llm, prompts
+from pipeline import pdf_reader, spreadsheet, ocr, extractor, llm, prompts, validator, reconcile
 from pipeline.errors import ProcessingError
-from .models import Document, DocumentPage, ProcessingEvent, ExtractionResult
+from .models import Document, DocumentPage, ProcessingEvent, ExtractionResult, ValidationIssue, Reconciliation
 log = logging.getLogger(__name__)
 CHUNK_PAGES = 20
 
@@ -183,6 +183,52 @@ def extract_segment(self, doc_id, idx, start, end, total):
     return idx
 
 
+def validate_result(r):
+    g = lambda k: (r.data.get(k) or {}).get("value")
+    r.supplier_key, r.number_key = validator.norm_key(g("supplier_name"))[:120], validator.norm_key(g("invoice_number"))[:80]
+    issues = validator.validate(r.data) if not r.error else []
+    if r.supplier_key and r.number_key:
+        dup = (ExtractionResult.objects.filter(supplier_key=r.supplier_key, number_key=r.number_key)
+               .exclude(pk=r.pk).exclude(document=r.document).select_related("document").first())
+        if dup:
+            issues.append({"code": "DUPLICATE_INVOICE", "severity": "error", "field": "invoice_number",
+                           "message": f"same supplier and invoice number already in {dup.document.filename}"})
+        same = ExtractionResult.objects.filter(document=r.document, supplier_key=r.supplier_key,
+                                               number_key=r.number_key).exclude(pk=r.pk).exists()
+        if same and r.segment > 0:
+            issues.append({"code": "DUPLICATE_INVOICE", "severity": "error", "field": "invoice_number",
+                           "message": "invoice number repeated inside this file"})
+    r.issues.all().delete()
+    ValidationIssue.objects.bulk_create([ValidationIssue(result=r, **i) for i in issues])
+    reasons = [f"{i['code']}: {i['message']}" for i in issues if i["severity"] == "error"]
+    r.review_reasons = reasons + [x for x in r.review_reasons if x not in reasons]
+    r.needs_review = bool(r.error) or any(i["severity"] == "error" for i in issues) or \
+        any(i["code"] == "LOW_CONFIDENCE" for i in issues) or bool(r.review_reasons)
+    r.save()
+
+
+def reconcile_document(doc):
+    ledgers = Document.objects.filter(kind="spreadsheet", status="COMPLETED")
+    rows = []
+    for L in ledgers:
+        rows += reconcile.ledger_rows(p.data for p in L.pages.all() if p.data)
+    for r in doc.results.exclude(error=""):
+        continue
+    for r in doc.results.filter(error=""):
+        r.recons.all().delete()
+        if rows:
+            st, diffs = reconcile.compare_to_ledger(r, rows)
+            Reconciliation.objects.create(kind="PDF_EXCEL", result=r, status=st, differences=diffs)
+            if st in ("MISMATCH", "MISSING_IN_LEDGER"):
+                ValidationIssue.objects.create(result=r, code=f"LEDGER_{st}", severity="warning",
+                                               field="ledger", message="; ".join(str(d) for d in diffs)[:500])
+        if r.number_key:
+            for o in ExtractionResult.objects.filter(number_key=r.number_key).exclude(document=doc)[:3]:
+                if o.supplier_key == r.supplier_key or not o.supplier_key:
+                    st, diffs = reconcile.compare_invoices(r, o)
+                    Reconciliation.objects.create(kind="PDF_PDF", result=r, other=o, status=st, differences=diffs)
+
+
 @shared_task
 def finalize_extraction(results, doc_id):
     doc = Document.objects.get(pk=doc_id)
@@ -191,6 +237,23 @@ def finalize_extraction(results, doc_id):
     if total and errs == total:
         code = "LLM_NOT_CONFIGURED" if qs.filter(error="LLM_NOT_CONFIGURED").exists() else "LLM_ERROR"
         return fail(doc, code, qs.first().error)
-    set_stage(doc, "EXTRACTED", 95)
-    status = Document.Status.NEEDS_REVIEW if qs.filter(needs_review=True).exists() else Document.Status.COMPLETED
+    set_stage(doc, "VALIDATION", 97)
+    for r in doc.results.all():
+        validate_result(r)
+    reconcile_document(doc)
+    set_stage(doc, "EXTRACTED", 99)
+    flagged = doc.results.filter(needs_review=True).exists() or \
+        ValidationIssue.objects.filter(result__document=doc, severity="error").exists()
+    status = Document.Status.NEEDS_REVIEW if flagged else Document.Status.COMPLETED
     set_stage(doc, "COMPLETED", 100, status)
+
+
+@shared_task
+def revalidate_all():
+    for doc in Document.objects.exclude(kind="spreadsheet").filter(results__isnull=False).distinct():
+        for r in doc.results.all():
+            validate_result(r)
+        reconcile_document(doc)
+        flagged = doc.results.filter(needs_review=True).exists()
+        Document.objects.filter(pk=doc.pk).update(
+            status=Document.Status.NEEDS_REVIEW if flagged else Document.Status.COMPLETED)

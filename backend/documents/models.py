@@ -55,6 +55,8 @@ class ProcessingEvent(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     
 class ExtractionResult(models.Model):
+    supplier_key = models.CharField(max_length=120, db_index=True, blank=True)
+    number_key = models.CharField(max_length=80, db_index=True, blank=True)
     document = models.ForeignKey(Document, related_name="results", on_delete=models.CASCADE)
     segment = models.PositiveIntegerField(default=0)
     page_start = models.PositiveIntegerField(default=1)
@@ -74,3 +76,26 @@ class ExtractionResult(models.Model):
     class Meta:
         unique_together = ("document", "segment")
         ordering = ["segment"]
+        
+        
+class ValidationIssue(models.Model):
+    result = models.ForeignKey(ExtractionResult, related_name="issues", on_delete=models.CASCADE)
+    code = models.CharField(max_length=40, db_index=True)
+    severity = models.CharField(max_length=10)   # error | warning
+    field = models.CharField(max_length=60, blank=True)
+    message = models.TextField()
+    resolved = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-severity", "id"]
+
+
+class Reconciliation(models.Model):
+    kind = models.CharField(max_length=20)   # PDF_EXCEL | PDF_PDF
+    result = models.ForeignKey(ExtractionResult, related_name="recons", on_delete=models.CASCADE)
+    ledger = models.ForeignKey(Document, null=True, blank=True, related_name="+", on_delete=models.CASCADE)
+    other = models.ForeignKey(ExtractionResult, null=True, blank=True, related_name="+", on_delete=models.CASCADE)
+    status = models.CharField(max_length=20)
+    differences = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True)
