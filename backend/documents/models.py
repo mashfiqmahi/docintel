@@ -1,6 +1,6 @@
 import uuid
 from django.db import models
-
+from pgvector.django import VectorField
 
 class Document(models.Model):
     class Status(models.TextChoices):
@@ -26,7 +26,7 @@ class Document(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     warnings = models.JSONField(default=list, blank=True)
-
+    owner = models.ForeignKey("auth.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="documents")
 
     class Meta:
         ordering = ["-created_at"]
@@ -99,3 +99,18 @@ class Reconciliation(models.Model):
     status = models.CharField(max_length=20)
     differences = models.JSONField(default=list)
     created_at = models.DateTimeField(auto_now_add=True)
+
+class CorrectionLog(models.Model):
+    result = models.ForeignKey(ExtractionResult, related_name="corrections", on_delete=models.CASCADE)
+    field = models.CharField(max_length=60)
+    old_value = models.TextField(blank=True)
+    new_value = models.TextField(blank=True)
+    user = models.ForeignKey("auth.User", null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class Embedding(models.Model):
+    document = models.ForeignKey(Document, related_name="embeddings", on_delete=models.CASCADE)
+    chunk_no = models.PositiveIntegerField(default=0)
+    text = models.TextField()
+    vector = VectorField(dimensions=768)

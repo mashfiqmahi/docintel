@@ -1,6 +1,10 @@
 import hashlib
 import logging
 import os
+from datetime import timedelta
+from django.utils import timezone
+from pipeline import embeddings
+from .models import Embedding
 from celery import shared_task, chord
 
 from pipeline import pdf_reader, spreadsheet, ocr, extractor, llm, prompts, validator, reconcile
@@ -30,6 +34,7 @@ def finish_text_stage(doc, warnings):
     doc.save(update_fields=["warnings", "updated_at"])
     set_stage(doc, "TEXT_EXTRACTED", 40)
     if doc.kind == "spreadsheet":   # ledgers are reconciled in step 5, not sent to the LLM
+        index_document.delay(str(doc.id))
         set_stage(doc, "COMPLETED", 100, Document.Status.COMPLETED)
     else:
         extract_document.delay(str(doc.id))
@@ -188,7 +193,8 @@ def validate_result(r):
     r.supplier_key, r.number_key = validator.norm_key(g("supplier_name"))[:120], validator.norm_key(g("invoice_number"))[:80]
     issues = validator.validate(r.data) if not r.error else []
     if r.supplier_key and r.number_key:
-        dup = (ExtractionResult.objects.filter(supplier_key=r.supplier_key, number_key=r.number_key)
+        dup = (ExtractionResult.objects.filter(supplier_key=r.supplier_key, number_key=r.number_key,
+                                               document__owner=r.document.owner)
                .exclude(pk=r.pk).exclude(document=r.document).select_related("document").first())
         if dup:
             issues.append({"code": "DUPLICATE_INVOICE", "severity": "error", "field": "invoice_number",
@@ -208,7 +214,7 @@ def validate_result(r):
 
 
 def reconcile_document(doc):
-    ledgers = Document.objects.filter(kind="spreadsheet", status="COMPLETED")
+    ledgers = Document.objects.filter(kind="spreadsheet", status="COMPLETED", owner=doc.owner)
     rows = []
     for L in ledgers:
         rows += reconcile.ledger_rows(p.data for p in L.pages.all() if p.data)
@@ -223,7 +229,7 @@ def reconcile_document(doc):
                 ValidationIssue.objects.create(result=r, code=f"LEDGER_{st}", severity="warning",
                                                field="ledger", message="; ".join(str(d) for d in diffs)[:500])
         if r.number_key:
-            for o in ExtractionResult.objects.filter(number_key=r.number_key).exclude(document=doc)[:3]:
+            for o in ExtractionResult.objects.filter(number_key=r.number_key, document__owner=doc.owner).exclude(document=doc)[:3]:
                 if o.supplier_key == r.supplier_key or not o.supplier_key:
                     st, diffs = reconcile.compare_invoices(r, o)
                     Reconciliation.objects.create(kind="PDF_PDF", result=r, other=o, status=st, differences=diffs)
@@ -245,6 +251,7 @@ def finalize_extraction(results, doc_id):
     flagged = doc.results.filter(needs_review=True).exists() or \
         ValidationIssue.objects.filter(result__document=doc, severity="error").exists()
     status = Document.Status.NEEDS_REVIEW if flagged else Document.Status.COMPLETED
+    index_document.delay(str(doc.id))
     set_stage(doc, "COMPLETED", 100, status)
 
 
@@ -257,3 +264,30 @@ def revalidate_all():
         flagged = doc.results.filter(needs_review=True).exists()
         Document.objects.filter(pk=doc.pk).update(
             status=Document.Status.NEEDS_REVIEW if flagged else Document.Status.COMPLETED)
+
+
+
+
+
+@shared_task
+def index_document(doc_id):
+    doc = Document.objects.get(pk=doc_id)
+    doc.embeddings.all().delete()
+    text = "\n".join(doc.pages.exclude(text="").order_by("page_no").values_list("text", flat=True))
+    parts = embeddings.chunks(text)
+    if not parts:
+        return
+    try:
+        vecs = embeddings.embed(parts)
+    except Exception:
+        log.exception("embedding failed")   # search degrades to keyword only
+        return
+    Embedding.objects.bulk_create([Embedding(document=doc, chunk_no=i, text=t, vector=v)
+                                   for i, (t, v) in enumerate(zip(parts, vecs))])
+
+
+@shared_task
+def sweep_stuck():
+    cutoff = timezone.now() - timedelta(minutes=20)
+    for d in Document.objects.filter(status="PROCESSING", updated_at__lt=cutoff):
+        fail(d, "TIMEOUT", "Processing did not finish, use reprocess")

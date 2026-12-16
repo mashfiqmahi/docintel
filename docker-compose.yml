@@ -23,6 +23,9 @@ services:
   worker:
     <<: *backend
     command: celery -A config worker -l info --concurrency=4
+  beat:
+    <<: *backend
+    command: celery -A config beat -l info
 
 volumes:
   pgdata:
